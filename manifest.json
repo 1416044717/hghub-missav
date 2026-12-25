@@ -1,1 +1,1 @@
-{"description": "HGhub 插件订阅：MissAV（missav.ws）首页分区、分类、搜索、详情与 HLS 播放。", "name": "MissAV 订阅源", "plugins": [{"description": "MissAV（missav.ws）：首页分区、分类、搜索、详情与 HLS 播放。站点有 Cloudflare 防护，当前网络被拦截时会明确报错，可换网络或线路重试。", "id": "missav", "name": "MissAV", "url": "missav.js", "version": "1.0.1"}]}
+{"description": "HGhub 插件订阅：MissAV（missav.ws）首页分区、分类、搜索、详情与 HLS 播放。", "name": "MissAV 订阅源", "plugins": [{"description": "MissAV（missav.ws）：首页分区、分类、搜索、详情与 HLS 播放。站点有 Cloudflare 防护，当前网络被拦截时会明确报错，可换网络或线路重试。", "id": "missav", "name": "MissAV", "url": "missav.js", "version": "1.0.2"}]}

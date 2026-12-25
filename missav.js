@@ -4,7 +4,7 @@
 export const meta = {
   id: 'missav',
   name: 'MissAV',
-  version: '1.0.1',
+  version: '1.0.2',
   protocol: 1,
   description: 'MissAV（missav.ws）：首页分区、分类、搜索、详情与 HLS 播放。站点有 Cloudflare 防护，当前网络被拦截时会明确报错，可换网络或线路重试。',
   author: 'wei',
@@ -324,30 +324,32 @@ export default function (hg) {
     const seen = {};
     const text = String(html);
     // 1) packer 词表直读：'m3u8|{uuid 各段逆序}|com|surrit|https|video'，逆序拼回 playlist
-    const packed = text.match(/'m3u8(.*?)video/);
-    if (packed) {
+    //    页面可能有多个 packer（正片/预告/广告），全部收集，播放前逐个实测
+    const packedRe = /'m3u8(.*?)video/g;
+    let packed;
+    while ((packed = packedRe.exec(text)) !== null && out.length < 4) {
       const parts = packed[1].split('|').reverse();
       if (parts.length >= 9) {
         const uuid = [parts[4], parts[5], parts[6], parts[7], parts[8]].join('-');
         if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(uuid)) {
           const url = 'https://surrit.com/' + uuid.toLowerCase() + '/playlist.m3u8';
-          seen[url] = true; out.push(url);
+          if (!seen[url]) { seen[url] = true; out.push(url); }
         }
       }
     }
     // 2) 明文 m3u8
     collectM3u8(text, out, seen);
     // 3) packer 安全解包后抽取
-    if (!out.length) {
-      const scripts = text.match(/eval\(function\(p,a,c,k,e,[dr]\)[\s\S]*?<\/script>/g) || [];
-      for (let i = 0; i < scripts.length && i < 8; i++) {
-        collectM3u8(unpackPacker(scripts[i]), out, seen);
-      }
+    const scripts = text.match(/eval\(function\(p,a,c,k,e,[dr]\)[\s\S]*?<\/script>/g) || [];
+    for (let i = 0; i < scripts.length && i < 8; i++) {
+      collectM3u8(unpackPacker(scripts[i]), out, seen);
     }
-    if (!out.length) {
-      // 4) surrit uuid 出现在 seek 缩略图等地址里，反推 playlist
-      const surrit = text.match(/surrit\.com\/([0-9a-f]{8}-[0-9a-f-]{27})\//i);
-      if (surrit) out.push('https://surrit.com/' + surrit[1].toLowerCase() + '/playlist.m3u8');
+    // 4) surrit uuid 出现在 seek 缩略图等地址里，反推 playlist
+    const surritRe = /surrit\.com\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\//gi;
+    let sm;
+    while ((sm = surritRe.exec(text)) !== null && out.length < 6) {
+      const url = 'https://surrit.com/' + sm[1].toLowerCase() + '/playlist.m3u8';
+      if (!seen[url]) { seen[url] = true; out.push(url); }
     }
     if (!out.length) {
       // 5) 最后兜底：旧封面 fourhoi/{uuid}/ 与视频 surrit/{uuid}/ 历史上同 uuid（不保证）
@@ -364,18 +366,61 @@ export default function (hg) {
     });
     return out.slice(0, 16);
   }
-  function toStreams(urls) {
-    return urls.map(function (url) {
-      const h = url.match(/(\d{3,4})x(\d{3,4})/);
-      const stream = {
-        url: url, format: 'hls',
-        headers: { Referer: origin() + '/', Origin: origin(), 'User-Agent': UA },
-      };
-      if (/playlist\.m3u8/.test(url)) stream.label = '自动';
-      else if (h) { stream.label = h[2] + 'P'; stream.height = parseInt(h[2], 10); }
-      if (h) stream.height = parseInt(h[2], 10);
-      return stream;
+  function headerSets(id) {
+    const base = origin();
+    const detail = base + '/' + LANG + '/' + id;
+    // 浏览器里播放器拉清单时 Referer 是详情页、Origin 是站点；CDN 可能按此校验
+    return [
+      { Referer: detail, Origin: base, 'User-Agent': UA },
+      { Referer: base + '/', Origin: base, 'User-Agent': UA },
+      { Referer: 'https://missav.ws/', Origin: 'https://missav.ws', 'User-Agent': UA },
+      { Referer: detail, 'User-Agent': UA },
+      { 'User-Agent': UA },
+    ];
+  }
+  function streamOf(url, headers, label) {
+    const h = url.match(/(\d{3,4})x(\d{3,4})/);
+    const stream = { url: url, format: 'hls', headers: headers };
+    if (label) stream.label = label;
+    else if (/playlist\.m3u8/.test(url)) stream.label = '自动';
+    else if (h) stream.label = h[2] + 'P';
+    if (h) stream.height = parseInt(h[2], 10);
+    return stream;
+  }
+  async function probePlaylist(url, headers, ctx) {
+    try {
+      const res = await hg.http.fetch({
+        url: url, headers: headers, responseType: 'text',
+        timeoutMs: 8000, retry: 0, maxBytes: 512 * 1024,
+        signal: ctx && ctx.signal,
+      });
+      return !!(res.ok && typeof res.data === 'string' && res.data.indexOf('#EXTM3U') >= 0);
+    } catch (e) { return false; }
+  }
+  // 返回播放地址前先实测清单：逐个候选地址 × 请求头组合，挑能拉到的；
+  // 全部测不通也照常返回（播放器网络与插件可能不同），并把不同请求头作为备用流
+  async function verifiedStreams(urls, id, ctx) {
+    const sets = headerSets(id);
+    const candidates = urls.slice(0, 4);
+    for (let i = 0; i < candidates.length; i++) {
+      for (let j = 0; j < sets.length; j++) {
+        if (await probePlaylist(candidates[i], sets[j], ctx)) {
+          const streams = [streamOf(candidates[i], sets[j])];
+          candidates.forEach(function (u, k) {
+            if (k !== i) streams.push(streamOf(u, sets[j], /playlist\.m3u8/.test(u) ? '备用' + k : undefined));
+          });
+          return streams;
+        }
+      }
+    }
+    const streams = [];
+    candidates.forEach(function (u, k) {
+      streams.push(streamOf(u, sets[0], k === 0 || !/playlist\.m3u8/.test(u) ? undefined : '备用' + k));
     });
+    sets.slice(1).forEach(function (headers, j) {
+      streams.push(streamOf(candidates[0], headers, '备用头' + (j + 1)));
+    });
+    return streams;
   }
   async function cacheStreams(id, urls) {
     try { await hg.storage.set('play:' + id, { urls: urls, at: Date.now() }, { ttlSec: 600 }); } catch (e) { /* 缓存失败不影响播放 */ }
@@ -537,7 +582,7 @@ export default function (hg) {
       resolvePlayback: async function (params, ctx) {
         if (params.reason !== 'refresh') {
           const cached = await cachedStreams(params.mediaId);
-          if (cached) return { streams: toStreams(cached) };
+          if (cached) return { streams: await verifiedStreams(cached, params.mediaId, ctx) };
         }
         const html = await fetchHtml(
           origin() + '/' + LANG + '/' + params.mediaId, ctx, { notFound: true });
@@ -546,7 +591,7 @@ export default function (hg) {
           fail('UPSTREAM_CHANGED', '未找到播放地址，MissAV 播放器结构可能已变化');
         }
         await cacheStreams(params.mediaId, urls);
-        return { streams: toStreams(urls) };
+        return { streams: await verifiedStreams(urls, params.mediaId, ctx) };
       },
     },
   };

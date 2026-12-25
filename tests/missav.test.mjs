@@ -153,13 +153,13 @@ check('meta 与 manifest 一致', () => {
   check('packer 解包抽 m3u8（走详情缓存）', () => {
     assert.equal(play.streams[0].url, `https://surrit.com/${UUID}/playlist.m3u8`);
     assert.equal(play.streams[0].format, 'hls');
-    assert.equal(play.streams[0].headers.Referer, 'https://missav.ws/');
-    assert.equal(h.calls.length, 1, '详情后播放应命中缓存不重复请求');
+    assert.equal(play.streams[0].headers.Referer, 'https://missav.ws/cn/ssis-123');
+    assert.equal(h.calls.filter((u) => u.includes('/cn/ssis-123')).length, 1, '详情后播放应命中缓存不重复抓详情');
   });
   const refreshed = await h.api.media.resolvePlayback({ mediaId: 'ssis-123', episodeId: 'main', reason: 'refresh' }, {});
   check('refresh 重新抓详情', () => {
     assert.equal(refreshed.streams[0].url, `https://surrit.com/${UUID}/playlist.m3u8`);
-    assert.equal(h.calls.length, 2);
+    assert.equal(h.calls.filter((u) => u.includes('/cn/ssis-123')).length, 2);
   });
 }
 
@@ -238,6 +238,18 @@ check('meta 与 manifest 一致', () => {
   check('记住可用镜像不再先撞主站', () => {
     assert.equal(again.items.length, 2);
     assert.ok(h.calls.at(-1).startsWith('https://missav.ai/'));
+  });
+}
+
+
+{
+  // 播放前实测清单：surrit 清单可拉到时只返回实测通过的请求头
+  const h = setup([['/cn/ssis-123', ok(DETAIL)], ['surrit.com', ok('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\n720p.m3u8')]]);
+  const play = await h.api.media.resolvePlayback({ mediaId: 'ssis-123', episodeId: 'main', reason: 'play' }, {});
+  check('播放前实测清单通过', () => {
+    assert.equal(play.streams[0].url, `https://surrit.com/${UUID}/playlist.m3u8`);
+    assert.equal(play.streams[0].headers.Referer, 'https://missav.ws/cn/ssis-123');
+    assert.equal(h.calls.filter((u) => u.includes('surrit.com')).length, 1, '第一组请求头通过就不继续试');
   });
 }
 
