@@ -201,7 +201,7 @@ check('meta 与 manifest 一致', () => {
   const challenge = { ok: false, status: 403, data: '<title>Just a moment...</title>', headers: {}, setCookies: [], fromCache: false };
   const h = setup([['/cn/', challenge]]);
   await assert.rejects(h.api.catalog.list({ categoryId: 'new' }, {}),
-    (e) => e.code === 'INTERACTION_REQUIRED' && /Cloudflare/.test(e.message));
+    (e) => e.code === 'INTERACTION_REQUIRED' && /所有线路都被拦截/.test(e.message));
   passed++; console.log('ok - 403 挑战明确报错不吞空列表');
   await assert.rejects(h.api.home.getSections({}, {}), (e) => e.code === 'INTERACTION_REQUIRED');
   passed++; console.log('ok - 首页 403 上抛');
@@ -219,6 +219,25 @@ check('meta 与 manifest 一致', () => {
   check('home listSection 分页', () => {
     assert.ok(h.calls.at(-1).includes('/cn/today-hot?page=2'));
     assert.equal(more.items.length, 2);
+  });
+}
+
+
+{
+  // missav.ws 451 地区过滤时自动切 missav.ai 并记住线路
+  const blocked = { ok: false, status: 451, data: 'Unavailable For Legal Reasons', headers: {}, setCookies: [], fromCache: false };
+  const h = setup([['missav.ws', blocked], ['missav.ai', ok(LIST)]]);
+  const page = await h.api.catalog.list({ categoryId: 'new' }, {});
+  check('451 自动切换镜像', () => {
+    assert.equal(page.items.length, 2);
+    assert.equal(h.store.get('base'), 'https://missav.ai');
+    assert.ok(h.calls[0].startsWith('https://missav.ws/'));
+    assert.ok(h.calls[1].startsWith('https://missav.ai/'));
+  });
+  const again = await h.api.catalog.list({ categoryId: 'new' }, {});
+  check('记住可用镜像不再先撞主站', () => {
+    assert.equal(again.items.length, 2);
+    assert.ok(h.calls.at(-1).startsWith('https://missav.ai/'));
   });
 }
 

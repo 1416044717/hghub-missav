@@ -4,13 +4,13 @@
 export const meta = {
   id: 'missav',
   name: 'MissAV',
-  version: '1.0.0',
+  version: '1.0.1',
   protocol: 1,
   description: 'MissAV（missav.ws）：首页分区、分类、搜索、详情与 HLS 播放。站点有 Cloudflare 防护，当前网络被拦截时会明确报错，可换网络或线路重试。',
   author: 'wei',
   kind: 'source',
   mature: true,
-  linkDomains: ['missav.ws'],
+  linkDomains: ['missav.ws', 'missav.ai', 'missav123.com', 'missav.live'],
   defaultHeaders: {
     Referer: 'https://missav.ws/',
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
@@ -21,6 +21,13 @@ export const meta = {
 const SITE = 'https://missav.ws';
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const LANG = 'cn';
+// 镜像线路：missav.ws 在部分地区被过滤（HTTP 451，如日本/台湾节点），自动切换到可用镜像
+const MIRRORS = [
+  { id: 'ws', label: 'missav.ws（主站）', url: 'https://missav.ws' },
+  { id: 'ai', label: 'missav.ai（镜像）', url: 'https://missav.ai' },
+  { id: '123', label: 'missav123.com（镜像）', url: 'https://missav123.com' },
+  { id: 'live', label: 'missav.live（镜像）', url: 'https://missav.live' },
+];
 
 // 固定栏目：path 为 /cn/ 之后的站内路径。运行时不全量抓 genres/actresses，避免慢与触发风控。
 const CATEGORIES = [
@@ -68,10 +75,27 @@ const RESERVED = {};
  .split(' ').forEach(function (s) { RESERVED[s] = true; });
 
 export default function (hg) {
+  let activeBase = '';
+  let baseLoaded = false;
   function origin() {
+    if (activeBase) return activeBase;
     const cur = hg.endpoint && hg.endpoint.current;
     if (cur && typeof cur.url === 'string' && cur.url) return cur.url.replace(/\/$/, '');
     return SITE;
+  }
+  async function rememberBase(base) {
+    activeBase = base;
+    try { await hg.storage.set('base', base); } catch (e) { /* 忽略 */ }
+  }
+  async function loadBase() {
+    if (baseLoaded) return;
+    baseLoaded = true;
+    try {
+      const saved = await hg.storage.get('base');
+      if (typeof saved === 'string' && MIRRORS.some(function (m) { return m.url === saved; })) {
+        activeBase = saved;
+      }
+    } catch (e) { /* 忽略 */ }
   }
   function fail(code, message, extra) { throw new hg.PluginError(code, message, extra); }
   function pageOf(cursor) {
@@ -110,38 +134,47 @@ export default function (hg) {
     return (m[1] ? parseInt(m[1], 10) * 3600 : 0) + parseInt(m[2], 10) * 60 + parseInt(m[3], 10);
   }
   function isChallenge(status, html) {
-    if (status === 403 || status === 503) return true;
+    if (status === 403 || status === 451 || status === 503) return true;
     const head = String(html || '').slice(0, 6000);
     return /Just a moment|cf-challenge|challenge-platform|Attention Required|cdn-cgi\/challenge/i.test(head);
   }
 
   async function fetchHtml(url, ctx, opts) {
     opts = opts || {};
-    const res = await hg.http.fetch({
-      url: url,
-      headers: {
-        'User-Agent': UA,
-        Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-        'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.6',
-        Referer: origin() + '/' + LANG + '/',
-      },
-      responseType: 'text',
-      timeoutMs: 20000,
-      retry: 1,
-      maxBytes: 8 * 1024 * 1024,
-      signal: ctx && ctx.signal,
-    });
-    if (isChallenge(res.status, res.data)) {
-      fail('INTERACTION_REQUIRED',
-        'MissAV 被 Cloudflare 拦截（HTTP ' + res.status + '），当前网络无法直接访问；换网络/代理或在插件线路里换镜像后重试');
+    await loadBase();
+    let path = url;
+    try { const u = new URL(url); path = u.pathname + u.search; } catch (e) { /* 用原样 */ }
+    const bases = [origin()].concat(MIRRORS.map(function (m) { return m.url; })
+      .filter(function (b) { return b !== origin(); }));
+    let lastStatus = 0;
+    for (let i = 0; i < bases.length; i++) {
+      const base = bases[i];
+      const res = await hg.http.fetch({
+        url: base + path,
+        headers: {
+          'User-Agent': UA,
+          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.6',
+          Referer: base + '/' + LANG + '/',
+        },
+        responseType: 'text',
+        timeoutMs: 20000,
+        retry: 1,
+        maxBytes: 8 * 1024 * 1024,
+        signal: ctx && ctx.signal,
+      });
+      if (isChallenge(res.status, res.data)) { lastStatus = res.status; continue; }
+      if (res.status === 404) {
+        if (opts.notFound) fail('NOT_FOUND', '内容不存在或已下架');
+        fail('UPSTREAM_ERROR', '页面不存在（HTTP 404）');
+      }
+      if (res.status === 429) fail('RATE_LIMITED', '请求过于频繁，稍后再试', { retryAfterSec: 60 });
+      if (!res.ok) { lastStatus = res.status; continue; }
+      if (base !== origin()) await rememberBase(base);
+      return res.data;
     }
-    if (res.status === 404) {
-      if (opts.notFound) fail('NOT_FOUND', '内容不存在或已下架');
-      fail('UPSTREAM_ERROR', '页面不存在（HTTP 404）');
-    }
-    if (res.status === 429) fail('RATE_LIMITED', '请求过于频繁，稍后再试', { retryAfterSec: 60 });
-    if (!res.ok) fail('UPSTREAM_ERROR', 'MissAV 暂时不可用（HTTP ' + res.status + '）');
-    return res.data;
+    fail('INTERACTION_REQUIRED',
+      'MissAV 所有线路都被拦截（HTTP ' + lastStatus + '）。451 多为地区过滤：换个 VPN 节点地区（避开日本/台湾节点）后重试');
   }
 
   function listUrl(path, page, extra) {
@@ -441,9 +474,7 @@ export default function (hg) {
 
   return {
     endpoints: {
-      list: function () {
-        return [{ id: 'ws', label: 'missav.ws（主站）', url: SITE }];
-      },
+      list: function () { return MIRRORS.slice(); },
     },
     home: {
       getSections: async function (params, ctx) {
